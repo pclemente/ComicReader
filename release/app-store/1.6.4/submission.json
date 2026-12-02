@@ -1,0 +1,34 @@
+{
+  "version": "1.6.4",
+  "build": "18",
+  "bundleIdentifier": "com.pabloclementeperez.ComicFlow",
+  "appStoreAppID": "1597314495",
+  "sourceCommit": "8f2b8fb41ccf36a9396bc0b8bd6240ef7e6c45a8",
+  "platforms": {
+    "macOS": {
+      "status": "Waiting for Review",
+      "submittedAt": "2026-12-02T09:42:00+01:00",
+      "timePrecision": "minute",
+      "reviewSubmissionID": "755b5f65-6e11-4219-8998-f0b880383964",
+      "reviewURL": "https://appstoreconnect.apple.com/apps/1597314495/distribution/reviewsubmissions/details/755b5f65-6e11-4219-8998-f0b880383964",
+      "itemsSubmitted": 1
+    },
+    "iOS": {
+      "status": "Waiting for Review",
+      "submittedAt": "2026-12-02T10:10:00+01:00",
+      "timePrecision": "minute",
+      "reviewSubmissionID": "5077dffa-3808-47c7-9597-e0dce4f09a8a",
+      "reviewURL": "https://appstoreconnect.apple.com/apps/1597314495/distribution/reviewsubmissions/details/5077dffa-3808-47c7-9597-e0dce4f09a8a",
+      "itemsSubmitted": 1
+    }
+  },
+  "releaseMode": "Automatic after approval",
+  "ratingsReset": false,
+  "englishSubtitle": "Read CBR, CBZ & PDF offline",
+  "localizations": [
+    "en-US",
+    "en-GB",
+    "es-ES"
+  ],
+  "validation": "validation.json"
+}

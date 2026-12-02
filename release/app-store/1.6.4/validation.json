@@ -1,0 +1,70 @@
+{
+  "version": "1.6.4",
+  "build": "18",
+  "archiveSource": "8f2b8fb41ccf36a9396bc0b8bd6240ef7e6c45a8",
+  "macOS": {
+    "hostedCases": {
+      "platform": "macOS 27.2.1 (Mac Catalyst)",
+      "passed": 23,
+      "failed": 0,
+      "skipped": 0,
+      "checks": [
+        "Foreground native Finder choices, Ask Each Time, cancel without losing the next file, opening without copying, and automatic import",
+        "A damaged archive is named in the error dialog while a valid file in the same selection is copied, then opened from the library after acknowledgement",
+        "Duplicate prevention, retained original contents, and loss of entitlement while the saved default is Import",
+        "Settings opens Apple’s official review URL; the system review API is eligible after qualifying reading and an explicit exit"
+      ]
+    },
+    "launchServices": {
+      "opened": [
+        "pdf",
+        "cbz",
+        "cbr"
+      ],
+      "checks": "Cold-start PDF; CBZ replaced the current reader; a classic RAR4 CBR displayed its first page. File hashes, permissions, modification times and sizes stayed unchanged; library database had zero comics.",
+      "scope": "Free opening, isolated QA container. The later change affected mixed import failure UI. Paid routing was tested in the hosted suite by substituting the entitlement decision."
+    },
+    "nativePlusChooser": {
+      "releaseSource": "8f2b8fb41ccf36a9396bc0b8bd6240ef7e6c45a8",
+      "checks": "The native sheet showed the filename and all three actions. Actual macOS accessibility button presses verified: Import to Library rendered an indexed two-page PDF copy; Cancel preserved that reader; Open Without Importing rendered the original classic CBR without adding a library copy. Both originals retained their content and file metadata.",
+      "scope": "Test-only entitlement decision, real native sheet, filesystem and production import code; no real customer purchase."
+    }
+  },
+  "reviewSolicitation": "No reviews posted during validation. Only Apple decides whether to show its in-app prompt.",
+  "purchaseModel": "Existing one-time Plus purchase; direct Mac reading and ordinary library import remain free.",
+  "mobile": {
+    "reviewTests": {
+      "run": "https://github.com/pclemente/ComicReader/actions/runs/46841345581",
+      "passedOn": [
+        "iPhone 18 Pro",
+        "iPad Pro 13-inch (M5)"
+      ],
+      "passedPerDevice": 13,
+      "skipped": 0,
+      "operatingSystem": "iOS 27.2 simulator"
+    },
+    "purchaseTest": {
+      "case": "testComicSearchCheckoutCancellationAndVerifiedRetry",
+      "store": "Local Apple StoreKit Test session",
+      "iPadRun": "https://github.com/pclemente/ComicReader/actions/runs/46841345581",
+      "iPhoneRun": "https://github.com/pclemente/ComicReader/actions/runs/46844798101",
+      "checks": [
+        "Cancellation records no transaction and leaves Search locked.",
+        "The verified retry creates exactly one Plus transaction and indexes the comic without another tap."
+      ]
+    },
+    "initialiPhoneAttempt": "The initial iPhone checkout test did not pass: XCTest interrupted its first query for the priced Buy button before any tap. The identical isolated test then passed on a fresh runner. The initial attempt is not counted as a pass."
+  },
+  "signedPackages": {
+    "iOS": {
+      "sha256": "41d0ee022b4abbd49bb096e7a3eed01e359c9fdd06d146babc72c8091de8e363",
+      "platform": "iOS",
+      "productionCloudEntitlements": true
+    },
+    "macOS": {
+      "sha256": "63233676c20445a57bb39cf80d10e77be1521fcd99e9e6ce7b082a9599784321",
+      "platform": "macOS",
+      "productionCloudEntitlements": true
+    }
+  }
+}
