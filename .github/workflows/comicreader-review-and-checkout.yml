@@ -1,0 +1,94 @@
+name: ComicReader 1.6.4 review and checkout QA
+on:
+  push:
+    branches: [codex/review-qa-1.6.4]
+permissions:
+  contents: read
+concurrency:
+  group: comicreader-review-and-checkout-1.6.4
+  cancel-in-progress: true
+jobs:
+  purchase:
+    name: Review and checkout on ${{ matrix.family }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - family: iPhone
+            model: iPhone 18 Pro
+          - family: iPad
+            model: iPad Pro 13-inch (M5)
+    runs-on: xcode-27
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      SIM_MODEL: ${{ matrix.model }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Start an isolated iOS 27.2 simulator
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          mkdir -p "$RUNNER_TEMP/qa"
+          xcrun simctl list devices available --json > "$RUNNER_TEMP/qa/devices.json"
+          device=$(python3 -c 'import os,json; j=json.load(open(os.environ["RUNNER_TEMP"]+"/qa/devices.json")); print(next(d["udid"] for rt,ds in j["devices"].items() if rt.endswith(".iOS-27-2") for d in ds if d["name"]==os.environ["SIM_MODEL"]))')
+          echo "SIM_ID=$device" >> "$GITHUB_ENV"
+          echo "Testing $SIM_MODEL ($device) on iOS 27.2."
+          xcrun simctl boot "$device"
+          xcrun simctl bootstatus "$device" -b
+      - name: Register the target application with the disposable simulator
+        run: |
+          set -euo pipefail
+          xcodebuild -project ComicFlow.xcodeproj -scheme ComicReader-StoreKit -configuration Debug -destination "platform=iOS Simulator,id=$SIM_ID" -derivedDataPath "$RUNNER_TEMP/build" -jobs 3 CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= build-for-testing > "$RUNNER_TEMP/qa/build.log"
+          xcrun simctl install "$SIM_ID" "$RUNNER_TEMP/build/Build/Products/Debug-iphonesimulator/ComicFlow.app"
+          xcrun simctl launch "$SIM_ID" com.pabloclementeperez.ComicFlow -AppleLanguages '(en)' -AppleLocale en_US
+          xcrun simctl get_app_container "$SIM_ID" com.pabloclementeperez.ComicFlow data
+          # Initial launch registers the installed bundle for the StoreKit daemon.
+          # No purchase is triggered. The actual test still requires the local-store readback.
+          sleep 8
+          xcrun simctl terminate "$SIM_ID" com.pabloclementeperez.ComicFlow
+      - name: Test review policy, reader exits, scene gating, and the Settings link
+        run: |
+          set -euo pipefail
+          xcodebuild -project ComicFlow.xcodeproj -scheme ComicReader-StoreKit -configuration Debug -destination "platform=iOS Simulator,id=$SIM_ID" -derivedDataPath "$RUNNER_TEMP/build" -parallel-testing-enabled NO -jobs 3 -test-timeouts-enabled YES -maximum-test-execution-time-allowance 180 -resultBundlePath "$RUNNER_TEMP/qa/Review.xcresult" -only-testing:ComicReaderTests/CRReviewPromptTests -only-testing:ComicReaderTests/ComicReaderTests/testSettingsWriteReviewButtonOpensTheCorrectAppStoreReviewPage -only-testing:ComicReaderTests/ComicReaderTests/testRenderedReaderSignalsOnlyAnExplicitReturnAsAReviewOpportunity -only-testing:ComicReaderTests/ComicReaderTests/testUndismissedNewsDoesNotSuppressEligibleReviewRequest CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= test-without-building | tee "$RUNNER_TEMP/qa/review.log"
+      - name: Verify local StoreKit cancellation and checkout retry
+        if: ${{ !cancelled() && env.SIM_ID != '' }}
+        run: |
+          set -euo pipefail
+          xcodebuild -project ComicFlow.xcodeproj -scheme ComicReader-StoreKit -configuration Debug -destination "platform=iOS Simulator,id=$SIM_ID" -derivedDataPath "$RUNNER_TEMP/build" -parallel-testing-enabled NO -jobs 3 -test-timeouts-enabled YES -maximum-test-execution-time-allowance 300 -resultBundlePath "$RUNNER_TEMP/qa/Release.xcresult" -only-testing:ComicReaderUITests/ComicReaderUITests/testComicSearchCheckoutCancellationAndVerifiedRetry CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= test-without-building | tee "$RUNNER_TEMP/qa/test.log"
+      - name: Record and validate individual results
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          xcrun xcresulttool get test-results summary --path "$RUNNER_TEMP/qa/Review.xcresult" > "$RUNNER_TEMP/qa/review-summary.json"
+          xcrun xcresulttool get test-results tests --path "$RUNNER_TEMP/qa/Review.xcresult" > "$RUNNER_TEMP/qa/review-tests.json"
+          xcrun xcresulttool get test-results summary --path "$RUNNER_TEMP/qa/Release.xcresult" > "$RUNNER_TEMP/qa/summary.json"
+          xcrun xcresulttool get test-results tests --path "$RUNNER_TEMP/qa/Release.xcresult" > "$RUNNER_TEMP/qa/tests.json"
+          python3 - <<'PY'
+          import json, os, pathlib
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])/"qa"
+          summary=json.loads((p/"summary.json").read_text()); print(json.dumps(summary,indent=2))
+          cases=[]
+          def descend(x):
+              if isinstance(x,list):
+                  for e in x: descend(e)
+              elif isinstance(x,dict):
+                  if x.get("nodeType")=="Test Case": cases.append((x.get("nodeIdentifier","")+" "+x.get("name",""),x.get("result")))
+                  descend(x.get("children",[])); descend(x.get("testNodes",[]))
+          descend(json.loads((p/"tests.json").read_text()))
+          descend(json.loads((p/"review-tests.json").read_text()))
+          print("Individual cases:",cases)
+          review_summary=json.loads((p/"review-summary.json").read_text()); print(json.dumps(review_summary,indent=2))
+          assert review_summary["result"]=="Passed" and review_summary["passedTests"]>=13 and not review_summary["failedTests"]
+          expected=["testComicSearchCheckoutCancellationAndVerifiedRetry","testSettingsWriteReviewButtonOpensTheCorrectAppStoreReviewPage","testRenderedReaderSignalsOnlyAnExplicitReturnAsAReviewOpportunity","testUndismissedNewsDoesNotSuppressEligibleReviewRequest","testOneCompletedComicQualifiesOnlyWithProgressAndFiveMinutesOfActiveReading","testAutomaticReplacementOrBriefOrUnreadableExitDoesNotReplayPriorReading"]
+          assert all(any(name in case and outcome=="Passed" for case,outcome in cases) for name in expected), "A required case did not pass"
+          PY
+      - name: Save XCTest evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: comicreader-storekit-${{ matrix.family }}
+          path: ${{ runner.temp }}/qa
+          retention-days: 7
