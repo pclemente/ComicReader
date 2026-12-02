@@ -27,3 +27,12 @@ Plus is optional. The same one-time upgrade supplies comic text search and
 quotes, reading lists, bookmarks, filters and the website download-to-library
 workflow on iPhone, iPad and Mac. Finder opening, ordinary imports, reading and
 iCloud sync do not require Plus.
+
+### Finder Opening in ComicReader Plus (Mac 1.6.4)
+
+When you open a compatible file from Finder with Plus, **Open Without Importing**
+reads it where it is. **Import to Library** keeps a copy for later reading and
+uses the library's existing iCloud setting. Neither action moves the original.
+In ComicReader's **Settings → Finder Opening**, choose **Ask Each Time** if
+you want to decide for each Finder selection, or set your preferred action
+on this Mac. Your Finder application associations are unchanged.

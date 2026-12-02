@@ -1,0 +1,1 @@
+You can now open the App Store’s Write a Review page directly from Settings. ComicReader waits for a natural break after reading before requesting a rating.

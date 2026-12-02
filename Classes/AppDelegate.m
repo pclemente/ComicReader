@@ -16,6 +16,7 @@
 #import "AppDelegate.h"
 #import "Library.h"
 #import "LibraryViewController.h"
+#import "CRComicPageSource.h"
 #import "Defaults.h"
 #import "Extensions_Foundation.h"
 #import "Extensions_UIKit.h"
@@ -225,6 +226,18 @@ static NSArray<NSURL*>* CRSortedURLsFromOpenContexts(NSSet<UIOpenURLContext*>* c
 
 - (BOOL)importComicAtURL:(NSURL*)url
        resultCompletion:(void (^)(BOOL imported, NSURL* libraryURL, BOOL createdCopy))completion {
+  return [self _importComicAtURL:url validateFinderFile:NO resultCompletion:completion];
+}
+
+#if TARGET_OS_MACCATALYST
+- (BOOL)importFinderComicAtURL:(NSURL*)url
+             resultCompletion:(void (^)(BOOL imported, NSURL* libraryURL, BOOL createdCopy))completion {
+  return [self _importComicAtURL:url validateFinderFile:YES resultCompletion:completion];
+}
+#endif
+
+- (BOOL)_importComicAtURL:(NSURL*)url validateFinderFile:(BOOL)validateFinderFile
+         resultCompletion:(void (^)(BOOL imported, NSURL* libraryURL, BOOL createdCopy))completion {
   if (!CRIsSupportedComicURL(url)) {
     if (completion) completion(NO, nil, NO);
     return NO;
@@ -246,6 +259,16 @@ static NSArray<NSURL*>* CRSortedURLsFromOpenContexts(NSSet<UIOpenURLContext*>* c
       if (![readableURL getResourceValue:&regularFile forKey:NSURLIsRegularFileKey error:&copyError] || !regularFile.boolValue) {
         [copyError retain];
         return;
+      }
+      if (validateFinderFile) {
+        // Match web-import validation: a supported extension is not sufficient.
+        // Decode a bounded first page off the main thread, inside file coordination.
+        CRComicPageSource* pages = [[[CRComicPageSource alloc] initWithPath:readableURL.path error:&copyError] autorelease];
+        if (!pages.pageCount || ![pages imageAtPageIndex:0 maxDimension:128
+                                  maximumUncompressedBytes:96ULL * 1024 * 1024 error:&copyError]) {
+          [copyError retain];
+          return;
+        }
       }
       NSString* root = [[LibraryConnection libraryRootPath] stringByResolvingSymlinksInPath];
       NSString* source = [readableURL.path stringByResolvingSymlinksInPath];
@@ -294,7 +317,7 @@ static NSArray<NSURL*>* CRSortedURLsFromOpenContexts(NSSet<UIOpenURLContext*>* c
         [self logEvent:@"app.open"];
       } else {
         XLOG_ERROR(@"Unable to import %@: %@", url.lastPathComponent, error);
-        [self showAlertWithTitle:NSLocalizedString(@"IMPORT_FAILED_TITLE", nil)
+        if (!validateFinderFile) [self showAlertWithTitle:NSLocalizedString(@"IMPORT_FAILED_TITLE", nil)
                         message:error.localizedDescription ?: NSLocalizedString(@"IMPORT_FAILED_MESSAGE", nil)
                          button:NSLocalizedString(@"INBOX_ALERT_BUTTON", nil)];
       }
@@ -311,7 +334,7 @@ static NSArray<NSURL*>* CRSortedURLsFromOpenContexts(NSSet<UIOpenURLContext*>* c
 - (void)openComicURLs:(NSArray<NSURL*>*)urls {
   if (urls.count == 0) return;
 #if TARGET_OS_MACCATALYST
-  [(LibraryViewController*)self.viewController enqueueComicURLsForOpening:urls];
+  [(LibraryViewController*)self.viewController enqueueFinderComicURLs:urls];
 #else
   for (NSURL* url in urls) {
     [self importComicAtURL:url];

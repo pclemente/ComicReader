@@ -9,6 +9,7 @@ public let CRPlusSyncRequestedNotification = Notification.Name("CRPlusSyncReques
     case readingLists
     case bookmarks
     case readingFilters
+    case finderOpening
 }
 
 @MainActor
@@ -300,6 +301,29 @@ public final class CRPlusViewController: UITableViewController, UIAdaptivePresen
         let previewSymbolName: String
     }
 
+    private struct Feature {
+        let title: String
+        let detail: String
+        let symbol: String
+        let identifier: String
+        var showsFilterPreview = false
+    }
+
+    private static let features: [Feature] = {
+        var items: [Feature] = []
+        #if targetEnvironment(macCatalyst)
+        items.append(Feature(title: "Open or import from Finder", detail: "Ask whether to read a comic in place or import a library copy. Set a default in Settings → Finder Opening.", symbol: "folder", identifier: "plus.finderOpeningFeature"))
+        #endif
+        items += [
+            Feature(title: "From website to your collection", detail: "Import supported PDF, CBZ and classic CBR downloads into a collection, with file checks and duplicate detection. Follow progress and open finished comics from the queue.", symbol: "arrow.down.doc", identifier: "plus.webImportFeature"),
+            Feature(title: "Search your comic. Keep a quote.", detail: "Build a text index for the comic you’re reading, jump to a matching page and save editable quotes. Recognition happens on this device.", symbol: "text.magnifyingglass", identifier: "plus.comicTextFeature"),
+            Feature(title: "Choose your next read", detail: "Build reading lists across folders. Smart queues gather in-progress, unread and read comics automatically.", symbol: "list.bullet.rectangle", identifier: "plus.readingListsFeature"),
+            Feature(title: "Return to a favorite page", detail: "Name a page with a bookmark and jump straight back to it.", symbol: "bookmark", identifier: "plus.bookmarksFeature"),
+            Feature(title: "Find your reading look", detail: "Try Clear Ink, Grayscale and Warm Paper in the free preview. Plus applies your chosen filter while you read; original files stay untouched.", symbol: "camera.filters", identifier: "plus.imageFiltersFeature", showsFilterPreview: true)
+        ]
+        return items
+    }()
+
     private var entryPresentation: EntryPresentation {
         switch entryContext {
         case .general:
@@ -310,6 +334,15 @@ public final class CRPlusViewController: UITableViewController, UIAdaptivePresen
                 previewTitle: "Import · Search · Organize",
                 previewDetail: "Website downloads, comic text search, reading lists, bookmarks and reading filters.",
                 previewSymbolName: "sparkles"
+            )
+        case .finderOpening:
+            return EntryPresentation(
+                title: "Open once or keep a library copy",
+                body: "With Plus, decide what happens when you open supported comics from Finder. Choose each time, or set a default on this Mac. The original stays where it is.",
+                symbolName: "folder.fill",
+                previewTitle: "Weekend issue.cbz",
+                previewDetail: "Open Without Importing · Import to Library",
+                previewSymbolName: "doc"
             )
         case .websiteImport:
             return EntryPresentation(
@@ -569,7 +602,7 @@ public final class CRPlusViewController: UITableViewController, UIAdaptivePresen
                                    numberOfRowsInSection section: Int) -> Int {
         switch self.section(at: section) {
         case .features:
-            return 5
+            return Self.features.count
         case .plus:
             return PlusRow.allCases.count
         case .freeSync:
@@ -629,15 +662,16 @@ public final class CRPlusViewController: UITableViewController, UIAdaptivePresen
         case .features:
             let cell = subtitleCell(reuseIdentifier: "Feature")
             var content = cell.defaultContentConfiguration()
-            content.text = ["From website to your collection", "Search your comic. Keep a quote.", "Choose your next read", "Return to a favorite page", "Find your reading look"][indexPath.row]
-            content.secondaryText = ["Import supported PDF, CBZ and classic CBR downloads into a collection, with file checks and duplicate detection. Follow progress and open finished comics from the queue.", "Build a text index for the comic you’re reading, jump to a matching page and save editable quotes. Recognition happens on this device.", "Build reading lists across folders. Smart queues gather in-progress, unread and read comics automatically.", "Name a page with a bookmark and jump straight back to it.", "Try Clear Ink, Grayscale and Warm Paper in the free preview. Plus applies your chosen filter while you read; original files stay untouched."][indexPath.row]
-            content.image = UIImage(systemName: ["arrow.down.doc", "text.magnifyingglass", "list.bullet.rectangle", "bookmark", "camera.filters"][indexPath.row])
+            let feature = Self.features[indexPath.row]
+            content.text = feature.title
+            content.secondaryText = feature.detail
+            content.image = UIImage(systemName: feature.symbol)
             content.textProperties.numberOfLines = 0
             content.secondaryTextProperties.numberOfLines = 0
             cell.contentConfiguration = content
-            cell.selectionStyle = indexPath.row == 4 ? .default : .none
-            cell.accessoryType = indexPath.row == 4 ? .disclosureIndicator : .none
-            cell.accessibilityIdentifier = ["plus.webImportFeature", "plus.comicTextFeature", "plus.readingListsFeature", "plus.bookmarksFeature", "plus.imageFiltersFeature"][indexPath.row]
+            cell.selectionStyle = feature.showsFilterPreview ? .default : .none
+            cell.accessoryType = feature.showsFilterPreview ? .disclosureIndicator : .none
+            cell.accessibilityIdentifier = feature.identifier
             return cell
         case .freeSync:
             let cell = subtitleCell(reuseIdentifier: "FreeSync")
@@ -686,7 +720,7 @@ public final class CRPlusViewController: UITableViewController, UIAdaptivePresen
 
         switch section {
         case .features:
-            if indexPath.row == 4 {
+            if Self.features[indexPath.row].showsFilterPreview {
                 showFilterPreview()
             }
         case .freeSync:

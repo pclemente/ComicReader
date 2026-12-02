@@ -16,7 +16,7 @@ Open up a page on iPhone Duo, pick up your library on iPad, or open a comic stra
 
 - **iPhone Duo:** your page and relative zoom stay with you as the display changes. Artwork and controls adapt around the active fold.
 - **iPhone, iPad and Mac:** optionally sync library comics, read status and your current page using your own iCloud storage.
-- **Open directly on Mac:** use Finder → Open With → ComicReader, or Command-O. Choose **Add to Library** when you want a library copy with saved progress and optional sync.
+- **Open directly on Mac:** use Finder → Open With → ComicReader, or Command-O. Choose **Add to Library** when you want a library copy with saved progress and optional sync. In Mac version 1.6.4, Plus can ask whether to open the original or import a copy when you open a file from Finder. Change the default in **Settings → Finder Opening**.
 - **Bring your collection:** import files, organise collections, read imported comics offline, and transfer with the local-network uploader or WebDAV.
 - **Read the words, too:** recognise text on the current page, then copy or share a phrase. Browse websites inside the app, save shortcuts, and manage normal or private sessions.
 

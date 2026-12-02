@@ -1,0 +1,3 @@
+Elige qué ocurre cuando abres un cómic desde Finder. ComicReader Plus puede preguntarte si quieres leerlo sin importarlo o guardar una copia en tu biblioteca. Puedes cambiar la opción predeterminada en Settings → Finder Opening. Compatible con PDF, CBZ/ZIP y CBR/RAR clásico.
+
+Abrir el original y elegir Add to Library desde el lector sigue siendo gratis. El archivo original no se mueve.

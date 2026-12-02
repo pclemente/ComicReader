@@ -80,7 +80,12 @@
   NSInteger _pendingWebComicPageIndex;
   NSInteger _pendingWebComicPageCount;
   BOOL _pendingWebComicCreatedCopy;
-  NSMutableArray<NSURL*>* _externalComicURLQueue;
+  NSMutableArray* _externalComicURLQueue;
+#if TARGET_OS_MACCATALYST
+  NSMutableArray* _finderOpenBatches;
+  BOOL _finderImportActive;
+  BOOL _finderSettingsTransition;
+#endif
   NSUInteger _externalComicLibraryScanAttempts;
   BOOL _incomingComicDismissalPending;
   BOOL _dismissPresentedComicForIncomingURL;
@@ -112,6 +117,10 @@
 - (void) saveState;
 + (NSArray<NSURL*>*)supportedComicURLsFromURLs:(NSArray<NSURL*>*)urls;
 - (void)enqueueComicURLsForOpening:(NSArray<NSURL*>*)urls;
+- (BOOL)hasPendingFinderOpening;
+#if TARGET_OS_MACCATALYST
+- (void)enqueueFinderComicURLs:(NSArray<NSURL*>*)urls;
+#endif
 @end
 
 @interface LibraryViewController (IBActions) <CRExternalComicReaderDelegate>

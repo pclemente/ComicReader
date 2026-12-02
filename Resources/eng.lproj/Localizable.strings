@@ -81,3 +81,5 @@
 "IMPORT_FAILED_MESSAGE" = "The selected file could not be copied into your library.";
 "COMIC_OPEN_FAILED_TITLE" = "Unable to Open Comic";
 "COMIC_OPEN_FAILED_MESSAGE" = "The file may be damaged, encrypted, or use an unsupported archive format.";
+
+"WRITE_REVIEW_BUTTON" = "Write a Review";

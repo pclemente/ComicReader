@@ -22,7 +22,11 @@ public final class CRWhatsNewBannerView: UIView {
         layer.cornerRadius = 16
         directionalLayoutMargins = .init(top: 12, leading: 16, bottom: 12, trailing: 12)
 
+        #if targetEnvironment(macCatalyst)
+        heading.text = "New in Plus: Finder Opening"
+        #else
         heading.text = "Open up your comics on iPhone Duo."
+        #endif
         heading.font = .preferredFont(forTextStyle: .headline)
         heading.adjustsFontForContentSizeCategory = true
         heading.numberOfLines = 0
@@ -38,7 +42,11 @@ public final class CRWhatsNewBannerView: UIView {
         addSubview(titleRow)
 
         let message = UILabel()
+        #if targetEnvironment(macCatalyst)
+        message.text = "Open a PDF, CBZ or classic CBR from Finder. Plus lets you choose whether to read it in place or import a library copy, and set a default for this Mac. Reading in place and adding a copy from the reader are still free."
+        #else
         message.text = "Keep your page and zoom as Duo opens and closes. New in 1.6: free web browsing and direct reading from Finder on Mac. Plus adds website imports with file and duplicate checks, alongside comic text search and reading lists. One purchase, no subscription. Duo support and iCloud sync stay free."
+        #endif
         message.font = .preferredFont(forTextStyle: .subheadline)
         message.adjustsFontForContentSizeCategory = true
         message.textColor = .secondaryLabel
@@ -90,7 +98,11 @@ public final class CRWhatsNewBannerView: UIView {
     deinit { NotificationCenter.default.removeObserver(self) }
 
     @objc private func refreshEntitlement() {
+        #if targetEnvironment(macCatalyst)
+        plus.setTitle(CRPlusStore.sharedStore.isUnlocked ? "Finder Opening…" : "Explore Finder Opening", for: .normal)
+        #else
         plus.setTitle(CRPlusStore.sharedStore.isUnlocked ? "Your Plus Tools" : "Explore Plus", for: .normal)
+        #endif
     }
 
     @objc public func preferredHeight(forWidth width: CGFloat) -> CGFloat {

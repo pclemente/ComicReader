@@ -43,10 +43,20 @@
 @interface CRReviewRequestRecorder : NSObject
 @property(nonatomic) NSUInteger requestCount;
 @property(nonatomic, weak) UIWindowScene* requestedScene;
+@property(nonatomic) NSInteger openedPageCount;
+@property(nonatomic) NSInteger closedPage;
+@property(nonatomic) BOOL userClosed;
 - (BOOL)requestReviewIfEligibleInScene:(UIWindowScene*)scene;
 @end
 
 @implementation CRReviewRequestRecorder
+- (void)beginReadingOnPage:(NSInteger)page pageCount:(NSInteger)count { self.openedPageCount = count; }
+- (void)endReadingOnPage:(NSInteger)page userInitiated:(BOOL)userInitiated {
+  self.closedPage = page;
+  self.userClosed = userInitiated;
+}
+- (void)pauseReading {}
+- (void)resumeReading {}
 - (BOOL)requestReviewIfEligibleInScene:(UIWindowScene*)scene {
   self.requestCount++;
   self.requestedScene = scene;
@@ -81,6 +91,29 @@
 @end
 
 #if TARGET_OS_MACCATALYST
+// The app-hosted tests below use the production Finder queue, alert, filesystem and
+// importer. Replace only StoreKit's yes/no answer and the display handoff, so a
+// test never opens a customer's library or presents a real purchase dialog.
+@interface LibraryViewController (FinderDecisionTesting)
+- (void)_handleFinderBatch:(id)batch presented:(UIViewController*)presented;
+- (void)_resolveFinderBatch:(id)batch mode:(NSString*)mode;
+@end
+@interface CRFinderDecisionLibrary : LibraryViewController
+@property(nonatomic) BOOL hasPlus;
+@property(nonatomic, strong) UIAlertController* decision;
+@end
+@implementation CRFinderDecisionLibrary
+- (void)loadView { self.view = [[UIView alloc] init]; }
+- (void)viewDidLoad {}
+- (BOOL)_canConfigureFinderOpening { return self.hasPlus; }
+- (void)_drainExternalComicURLQueue {}
+- (void)_scheduleExternalOpenDrain {}
+- (void)presentViewController:(UIViewController*)controller animated:(BOOL)animated completion:(void (^)(void))completion {
+  if ([controller isKindOfClass:UIAlertController.class]) self.decision = (UIAlertController*)controller;
+  if (completion) completion();
+}
+@end
+
 @interface CRQueueDrainTestComicViewController : ComicViewController
 @property(nonatomic) BOOL saveStateCalled;
 @end
@@ -190,6 +223,7 @@
   IMP original = method_setImplementation(getter, replacement);
   id previousNews = [library valueForKey:@"releaseNewsDismissed"];
   id previousStartup = [library valueForKey:@"startupPresentationsPending"];
+  id previousReplacement = [library valueForKey:@"incomingComicDismissalPending"];
   @try {
     [library setValue:@NO forKey:@"releaseNewsDismissed"];
     [library setValue:@NO forKey:@"startupPresentationsPending"];
@@ -201,11 +235,17 @@
     [library setValue:@YES forKey:@"startupPresentationsPending"];
     [library _showRatingScreen];
     XCTAssertEqual(recorder.requestCount, 1u, @"Active startup work must still defer the request");
+
+    [library setValue:@NO forKey:@"startupPresentationsPending"];
+    [library setValue:@YES forKey:@"incomingComicDismissalPending"];
+    [library _showRatingScreen];
+    XCTAssertEqual(recorder.requestCount, 1u, @"Replacing a reader with an incoming file must not ask");
   } @finally {
     method_setImplementation(getter, original);
     imp_removeBlock(replacement);
     [library setValue:previousNews forKey:@"releaseNewsDismissed"];
     [library setValue:previousStartup forKey:@"startupPresentationsPending"];
+    [library setValue:previousReplacement forKey:@"incomingComicDismissalPending"];
   }
 }
 
@@ -218,6 +258,73 @@
     if (match) return match;
   }
   return nil;
+}
+
+- (void)testSettingsWriteReviewButtonOpensTheCorrectAppStoreReviewPage {
+  LibraryViewController* library = (LibraryViewController*)[AppDelegate sharedDelegate].viewController;
+  [library loadViewIfNeeded];
+  UIButton* button = (UIButton*)[self viewWithAccessibilityIdentifier:@"settings.writeReview" underView:library.menuView];
+  XCTAssertTrue([button isKindOfClass:UIButton.class]);
+  if (!button) return;
+  XCTAssertTrue(CGRectContainsRect(library.menuView.bounds, button.frame));
+  XCTAssertGreaterThanOrEqual(CGRectGetHeight(button.frame), 44.0);
+
+  Method openURL = class_getInstanceMethod(UIApplication.class, @selector(openURL:options:completionHandler:));
+  __block NSURL* openedURL = nil;
+  IMP intercept = imp_implementationWithBlock(^(UIApplication* app, NSURL* url, NSDictionary* options, void (^completion)(BOOL)) {
+    openedURL = url;
+    if (completion) completion(YES);
+  });
+  IMP original = method_setImplementation(openURL, intercept);
+  @try {
+    [button sendActionsForControlEvents:UIControlEventTouchUpInside];
+    XCTAssertEqualObjects(openedURL.absoluteString, @"https://apps.apple.com/app/id1597314495?action=write-review");
+  } @finally {
+    method_setImplementation(openURL, original);
+    imp_removeBlock(intercept);
+  }
+}
+
+- (void)testRenderedReaderSignalsOnlyAnExplicitReturnAsAReviewOpportunity {
+  AppDelegate* app = [AppDelegate sharedDelegate];
+  UIViewController* host = app.viewController;
+  while (host.presentedViewController) host = host.presentedViewController;
+  XCTAssertNotNil(host.view.window);
+  NSURL* file = [self createPDFNamed:[NSString stringWithFormat:@"Review-%@.pdf", NSUUID.UUID.UUIDString]
+                         inDirectory:NSTemporaryDirectory()];
+  Class promptClass = NSClassFromString(@"CRReviewPrompt");
+  Method getter = class_getClassMethod(promptClass, NSSelectorFromString(@"sharedPrompt"));
+  CRReviewRequestRecorder* recorder = [CRReviewRequestRecorder new];
+  IMP intercept = imp_implementationWithBlock(^id(id receiver) { return recorder; });
+  IMP original = method_setImplementation(getter, intercept);
+  @try {
+    for (NSNumber* userExit in @[@YES, @NO]) {
+      recorder.openedPageCount = 0;
+      recorder.closedPage = -2;
+      ComicViewController* reader = [[ComicViewController alloc] initWithExternalFileURL:file delegate:nil];
+      reader.modalPresentationStyle = UIModalPresentationFullScreen;
+      XCTestExpectation* opened = [self expectationWithDescription:@"PDF is visible"];
+      [host presentViewController:reader animated:NO completion:^{ [opened fulfill]; }];
+      [self waitForExpectations:@[opened] timeout:4];
+      XCTAssertEqual(recorder.openedPageCount, 1);
+      if (userExit.boolValue) {
+        [reader navigationBar:reader.navigationBar shouldPopItem:reader.navigationBar.topItem];
+      } else {
+        [host dismissViewControllerAnimated:NO completion:nil];
+      }
+      NSPredicate* onClose = [NSPredicate predicateWithBlock:^BOOL(id object, NSDictionary* bindings) {
+        return !host.presentedViewController && recorder.closedPage != -2;
+      }];
+      XCTestExpectation* closed = [self expectationForPredicate:onClose evaluatedWithObject:recorder handler:nil];
+      [self waitForExpectations:@[closed] timeout:4];
+      XCTAssertEqual(recorder.userClosed, userExit.boolValue);
+      XCTAssertEqual(recorder.closedPage, userExit.boolValue ? 0 : -1);
+    }
+  } @finally {
+    method_setImplementation(getter, original);
+    imp_removeBlock(intercept);
+    [host dismissViewControllerAnimated:NO completion:nil];
+  }
 }
 - (void)assertSubviewsFitHorizontallyInView:(UIView*)view {
   for (UIView* subview in view.subviews) {
@@ -1225,6 +1332,113 @@
     library.presentedReader = nil;
     [library setValue:nil forKey:@"window"];
   }
+}
+
+- (void)testFinderAskCanCancelOnlyTheCurrentSelectionAndReadNextOriginal {
+  CRFinderDecisionLibrary* library = [CRFinderDecisionLibrary new];
+  library.hasPlus = YES;
+  NSString* prefix = NSUUID.UUID.UUIDString;
+  NSURL* one = [self createPDFNamed:[prefix stringByAppendingString:@"-one.pdf"] inDirectory:NSTemporaryDirectory()];
+  NSURL* two = [self createPDFNamed:[prefix stringByAppendingString:@"-two.pdf"] inDirectory:NSTemporaryDirectory()];
+  NSArray* paths = @[[[LibraryConnection libraryRootPath] stringByAppendingPathComponent:one.lastPathComponent],
+                     [[LibraryConnection libraryRootPath] stringByAppendingPathComponent:two.lastPathComponent]];
+  [self.createdPaths addObjectsFromArray:paths];
+  NSData* original = [NSData dataWithContentsOfURL:two];
+  NSUserDefaults* defaults = NSUserDefaults.standardUserDefaults;
+  id previous = [defaults objectForKey:@"finderOpeningBehavior"];
+  @try {
+    [defaults removeObjectForKey:@"finderOpeningBehavior"];
+    [[AppDelegate sharedDelegate].window addSubview:library.view];
+    [library enqueueFinderComicURLs:@[one, one, [one URLByAppendingPathExtension:@"txt"]]];
+    [library enqueueFinderComicURLs:@[two]];
+    NSArray* batches = [library valueForKey:@"finderOpenBatches"];
+    XCTAssertEqual(batches.count, 2u);
+    id first = batches.firstObject;
+    XCTAssertEqual([[first valueForKey:@"files"] count], 1u);
+    [library _handleFinderBatch:first presented:nil];
+    XCTAssertEqualObjects(library.decision.title, @"Open from Finder");
+    XCTAssertEqualObjects([library.decision.actions valueForKey:@"accessibilityIdentifier"],
+                          (@[@"finder.openWithoutImporting", @"finder.importToLibrary", @"finder.cancel"]));
+    [library _resolveFinderBatch:first mode:nil];
+    library.decision = nil;
+    XCTAssertTrue(library.hasPendingFinderOpening);
+    [defaults setObject:@"open" forKey:@"finderOpeningBehavior"];
+    [library _handleFinderBatch:batches.firstObject presented:nil];
+    XCTAssertFalse(library.hasPendingFinderOpening);
+    NSArray* queued = [library valueForKey:@"externalComicURLQueue"];
+    XCTAssertEqual(queued.count, 1u);
+    NSURL* readingURL = [queued.firstObject valueForKey:@"url"];
+    XCTAssertEqualObjects(readingURL, two);
+    ComicViewController* reader = [[ComicViewController alloc] initWithExternalFileURL:readingURL delegate:nil];
+    XCTAssertNotNil(reader);
+    XCTAssertTrue(reader.isExternalComic);
+    XCTAssertEqualObjects([NSData dataWithContentsOfURL:two], original);
+    for (NSString* path in paths) XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:path]);
+  } @finally {
+    [defaults setObject:previous forKey:@"finderOpeningBehavior"];
+    [library.view removeFromSuperview];
+  }
+}
+
+- (void)testFinderAutomaticImportPreservesOriginalSkipsInvalidAndDoesNotDuplicate {
+  CRFinderDecisionLibrary* library = [CRFinderDecisionLibrary new];
+  library.hasPlus = YES;
+  NSString* prefix = NSUUID.UUID.UUIDString;
+  NSURL* source = [self createPDFNamed:[prefix stringByAppendingString:@".pdf"] inDirectory:NSTemporaryDirectory()];
+  NSData* original = [NSData dataWithContentsOfURL:source];
+  NSURL* invalid = [[source URLByDeletingLastPathComponent] URLByAppendingPathComponent:[prefix stringByAppendingString:@"-invalid.cbz"]];
+  XCTAssertTrue([@"not a comic archive" writeToURL:invalid atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+  NSArray* paths = @[[[LibraryConnection libraryRootPath] stringByAppendingPathComponent:source.lastPathComponent],
+                     [[LibraryConnection libraryRootPath] stringByAppendingPathComponent:invalid.lastPathComponent],
+                     [[LibraryConnection libraryRootPath] stringByAppendingPathComponent:[prefix stringByAppendingString:@" (2).pdf"]]];
+  [self.createdPaths addObjectsFromArray:paths];
+  [self.createdPaths addObject:invalid.path];
+  NSUserDefaults* defaults = NSUserDefaults.standardUserDefaults;
+  id previous = [defaults objectForKey:@"finderOpeningBehavior"];
+  @try {
+    [defaults setObject:@"import" forKey:@"finderOpeningBehavior"];
+    for (int iteration=0; iteration<2; ++iteration) {
+      [library enqueueFinderComicURLs:iteration ? @[source] : @[invalid, source, source]];
+      NSArray* batches = [library valueForKey:@"finderOpenBatches"];
+      [library _handleFinderBatch:batches.firstObject presented:nil];
+      NSDate* until = [NSDate dateWithTimeIntervalSinceNow:15];
+      while (batches.count && until.timeIntervalSinceNow > 0)
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+      XCTAssertEqual(batches.count, 0u);
+      [self waitForLibrary];
+    }
+    XCTAssertEqualObjects([NSData dataWithContentsOfURL:source], original);
+    XCTAssertEqualObjects([NSData dataWithContentsOfFile:paths[0]], original);
+    XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:paths[1]]);
+    XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:paths[2]]);
+    NSArray* queued = [library valueForKey:@"externalComicURLQueue"];
+    XCTAssertTrue([queued containsObject:[NSURL fileURLWithPath:paths[0]]] ||
+                  [queued containsObject:[[NSURL fileURLWithPath:paths[0]] URLByResolvingSymlinksInPath]]);
+  } @finally {
+    [defaults setObject:previous forKey:@"finderOpeningBehavior"];
+  }
+}
+
+- (void)testRevokedFinderImportPreferenceCannotCopyOriginal {
+  CRFinderDecisionLibrary* library = [CRFinderDecisionLibrary new];
+  NSURL* original = [self createPDFNamed:[NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"pdf"] inDirectory:NSTemporaryDirectory()];
+  NSString* destination = [[LibraryConnection libraryRootPath] stringByAppendingPathComponent:original.lastPathComponent];
+  [self.createdPaths addObject:destination];
+  NSUserDefaults* defaults = NSUserDefaults.standardUserDefaults;
+  id previous = [defaults objectForKey:@"finderOpeningBehavior"];
+  @try {
+    [defaults setObject:@"import" forKey:@"finderOpeningBehavior"];
+    library.hasPlus = NO;
+    [library enqueueFinderComicURLs:@[original]];
+    id batch = [[library valueForKey:@"finderOpenBatches"] firstObject];
+    [batch setValue:@0 forKey:@"entitlementDeadline"]; // local verification did not grant Plus
+    [library _handleFinderBatch:batch presented:nil];
+    XCTAssertFalse(library.hasPendingFinderOpening);
+    XCTAssertNil(library.decision);
+    id queued = [[library valueForKey:@"externalComicURLQueue"] firstObject];
+    XCTAssertEqualObjects([queued valueForKey:@"url"], original);
+    XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:destination]);
+  } @finally { [defaults setObject:previous forKey:@"finderOpeningBehavior"]; }
 }
 
 - (void)testCatalystStandardOpenCommandIsAvailableAndTitledForLibraryAndReader {

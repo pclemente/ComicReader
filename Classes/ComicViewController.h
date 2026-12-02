@@ -56,6 +56,7 @@ FOUNDATION_EXPORT void CRRemoveDirectOpenTemporaryFileAtURL(NSURL* url);
   DocumentView* _documentView;
   UILabel* _pageLabel;
   BOOL _readerReady;
+  NSUInteger _reviewExitPageNumber;
   BOOL _preservingReaderForToolsSheet;
   UIBarButtonItem* _bookmarksButtonItem;
   UIBarButtonItem* _filtersButtonItem;

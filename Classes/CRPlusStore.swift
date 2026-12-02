@@ -95,6 +95,8 @@ public final class CRPlusStore: NSObject {
     }
 
     @objc public private(set) dynamic var isUnlocked = false
+    /// Finder can use the local entitlement result without waiting for product pricing.
+    @objc public private(set) var hasCheckedInitialEntitlement = false
     @objc public private(set) dynamic var isBusy = false
     @objc public private(set) dynamic var displayPrice: String?
     @objc public private(set) dynamic var error: NSError?
@@ -288,6 +290,7 @@ public final class CRPlusStore: NSObject {
         } catch {
             preparationError = error
         }
+        hasCheckedInitialEntitlement = true
 
         do {
             _ = try await loadProduct()

@@ -4,6 +4,7 @@ import UIKit
 
 struct CRReviewPromptPolicy: Equatable {
     var minimumQualifyingSessionDuration: TimeInterval = 60
+    var minimumCompletedComicDuration: TimeInterval = 5 * 60
     var minimumQualifyingSessions = 3
     var minimumDistinctReadingDays = 3
     var minimumTotalReadingDuration: TimeInterval = 10 * 60
@@ -28,6 +29,7 @@ struct CRReviewPromptSnapshot: Equatable {
 @MainActor
 public final class CRReviewPrompt: NSObject {
     @objc public static let sharedPrompt = CRReviewPrompt()
+    @objc public static let writeReviewURL = URL(string: "https://apps.apple.com/app/id1597314495?action=write-review")!
 
     private struct RequestAttempt: Codable, Equatable {
         let version: String
@@ -49,6 +51,8 @@ public final class CRReviewPrompt: NSObject {
 
     private struct ActiveReadingSession {
         let beganAt: Date
+        let initialPage: Int
+        let pageCount: Int
         var accumulatedDuration: TimeInterval
         var activeSegmentBeganAt: TimeInterval?
     }
@@ -68,6 +72,9 @@ public final class CRReviewPrompt: NSObject {
 
     private var persistedState: PersistedState
     private var activeReadingSession: ActiveReadingSession?
+    // Only the current visit may ask. Reopening the app or replacing the
+    // reader after an import must never replay an old opportunity.
+    private var reviewOpportunity: (finishedComic: Bool, uptime: TimeInterval)?
 
     private override init() {
         let defaults = UserDefaults.standard
@@ -122,10 +129,14 @@ public final class CRReviewPrompt: NSObject {
 
     /// Starts one logical reader session. Repeated appearance callbacks, such
     /// as those caused by a tools sheet, do not create additional sessions.
-    @objc public func beginReading() {
+    @objc(beginReadingOnPage:pageCount:)
+    public func beginReading(onPage initialPage: Int, pageCount: Int) {
         guard activeReadingSession == nil else { return }
+        reviewOpportunity = nil
         activeReadingSession = ActiveReadingSession(
             beganAt: now(),
+            initialPage: initialPage,
+            pageCount: pageCount,
             accumulatedDuration: 0,
             activeSegmentBeganAt: monotonicNow()
         )
@@ -138,7 +149,9 @@ public final class CRReviewPrompt: NSObject {
 
     /// Completes the logical reader session and records only monotonic time
     /// accumulated while it was active.
-    @objc public func endReading() {
+    @objc(endReadingOnPage:userInitiated:)
+    public func endReading(onPage closingPage: Int, userInitiated: Bool) {
+        reviewOpportunity = nil
         guard activeReadingSession != nil else { return }
         accrueActiveSegment()
         guard let session = activeReadingSession else { return }
@@ -146,6 +159,13 @@ public final class CRReviewPrompt: NSObject {
         persistedState.pendingReadingSession = nil
         recordCompletedSession(beganAt: session.beganAt,
                                duration: session.accumulatedDuration)
+        if userInitiated, (0..<max(0, session.pageCount)).contains(closingPage),
+           session.accumulatedDuration >= policy.minimumQualifyingSessionDuration {
+            let finished = session.initialPage >= 0 && session.initialPage < closingPage &&
+                closingPage == session.pageCount - 1 &&
+                session.accumulatedDuration >= policy.minimumCompletedComicDuration
+            reviewOpportunity = (finished, monotonicNow())
+        }
         saveState()
     }
 
@@ -207,11 +227,12 @@ public final class CRReviewPrompt: NSObject {
 
     private func attemptReviewRequest(sceneIsForeground: Bool,
                                       scene: UIWindowScene?) -> Bool {
-        guard sceneIsForeground,
-              activeReadingSession == nil,
-              persistedState.qualifyingSessionCount >= policy.minimumQualifyingSessions,
-              persistedState.qualifyingReadingDays.count >= policy.minimumDistinctReadingDays,
-              persistedState.totalReadingDuration >= policy.minimumTotalReadingDuration else {
+        let regularReader = persistedState.qualifyingSessionCount >= policy.minimumQualifyingSessions &&
+            persistedState.qualifyingReadingDays.count >= policy.minimumDistinctReadingDays &&
+            persistedState.totalReadingDuration >= policy.minimumTotalReadingDuration
+        guard sceneIsForeground, activeReadingSession == nil, let opportunity = reviewOpportunity,
+              (0...30).contains(monotonicNow() - opportunity.uptime),
+              opportunity.finishedComic || regularReader else {
             return false
         }
 
@@ -241,6 +262,7 @@ public final class CRReviewPrompt: NSObject {
         }
 
         persistedState.requestAttempts.append(RequestAttempt(version: version, date: requestDate))
+        reviewOpportunity = nil
         saveState()
         reviewRequester(scene)
         return true

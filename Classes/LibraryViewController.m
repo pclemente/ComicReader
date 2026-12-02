@@ -32,6 +32,45 @@
 
 @class ThumbnailView;
 
+#if TARGET_OS_MACCATALYST
+static NSString* const CRFinderOpeningKey = @"finderOpeningBehavior";
+static NSString* const CRReleaseNewsKey = @"releaseNewsFinderOpeningShown";
+
+// Keep the original URL (including its sandbox extension) alive from the scene
+// callback until the reader or the coordinated importer has acquired its own access.
+@interface CRFinderFile : NSObject
+@property(nonatomic, readonly) NSURL* url;
+- (instancetype)initWithURL:(NSURL*)url;
+@end
+@implementation CRFinderFile {
+  BOOL _scoped;
+}
+- (instancetype)initWithURL:(NSURL*)url {
+  if ((self = [super init])) {
+    _url = [url retain];
+    _scoped = [url startAccessingSecurityScopedResource];
+  }
+  return self;
+}
+- (void)dealloc {
+  if (_scoped) [_url stopAccessingSecurityScopedResource];
+  [_url release];
+  [super dealloc];
+}
+@end
+
+@interface CRFinderBatch : NSObject
+@property(nonatomic, copy) NSArray<CRFinderFile*>* files;
+@property(nonatomic) NSTimeInterval entitlementDeadline;
+@property(nonatomic) BOOL awaitingChoice;
+@end
+@implementation CRFinderBatch
+- (void)dealloc { [_files release]; [super dealloc]; }
+@end
+#else
+static NSString* const CRReleaseNewsKey = kDefaultKey_ReleaseNewsDismissed;
+#endif
+
 static NSString* CRResolvedComicPath(NSURL* url) {
   return [[url.path stringByResolvingSymlinksInPath] stringByStandardizingPath];
 }
@@ -134,6 +173,12 @@ static NSURL* CRStageDirectOpenPickerCopy(NSURL* sourceURL, NSError** error) {
 - (void)_refreshLibraryCommand:(UIKeyCommand*)command;
 - (Comic*)_indexedComicForURL:(NSURL*)url;
 - (void)_drainExternalComicURLQueue;
+- (void)_scheduleExternalOpenDrain;
+- (void)_didEnqueueExternalFiles;
+#if TARGET_OS_MACCATALYST
+- (void)_showFinderOpening:(id)sender;
+- (void)_handleFinderBatch:(CRFinderBatch*)batch presented:(UIViewController*)presented;
+#endif
 - (void)_enqueueComicURLsForOpening:(NSArray<NSURL*>*)urls
              deletesFilesOnClose:(BOOL)deletesFilesOnClose;
 - (void)_showDirectOpenFailureAlertForFilenames:(NSArray<NSString*>*)filenames;
@@ -254,6 +299,16 @@ static NSURL* CRStageDirectOpenPickerCopy(NSURL* sourceURL, NSError** error) {
             restoreButton=_restoreButton;
 @synthesize adaptiveViewportView=_adaptiveViewportView;
 
+- (BOOL)hasPendingFinderOpening {
+#if TARGET_OS_MACCATALYST
+  NSString* sheet = self.presentedViewController.viewIfLoaded.accessibilityIdentifier;
+  return _finderOpenBatches.count || _finderImportActive || _finderSettingsTransition ||
+    [sheet isEqualToString:@"finder.settings"] || [sheet isEqualToString:@"finder.offer"];
+#else
+  return NO;
+#endif
+}
+
 - (void) dealloc {
   _adaptiveViewportView.adaptiveViewportDelegate = nil;
   [_adaptiveViewportView release];
@@ -265,6 +320,9 @@ static NSURL* CRStageDirectOpenPickerCopy(NSURL* sourceURL, NSError** error) {
     CRRemoveDirectOpenTemporaryFileAtURL(url);
   }
   [_directOpenTemporaryURLs release];
+#if TARGET_OS_MACCATALYST
+  [_finderOpenBatches release];
+#endif
   [_externalComicURLQueue release];
   [super dealloc];
 }
@@ -473,7 +531,7 @@ static void __DisplayQueueCallBack(void* info) {
   if ((self = [super init])) {
     _window = window;
     _externalComicURLQueue = [[NSMutableArray alloc] init];
-    _releaseNewsDismissed = [[NSUserDefaults standardUserDefaults] boolForKey:kDefaultKey_ReleaseNewsDismissed];
+    _releaseNewsDismissed = [[NSUserDefaults standardUserDefaults] boolForKey:CRReleaseNewsKey];
     
     _comicImage = [[UIImage imageNamed: @"Comic-Background"] retain];
     XLOG_CHECK(_comicImage);
@@ -692,6 +750,202 @@ static void __DisplayQueueCallBack(void* info) {
   [self _enqueueComicURLsForOpening:urls deletesFilesOnClose:NO];
 }
 
+#if TARGET_OS_MACCATALYST
+- (BOOL)_canConfigureFinderOpening {
+  return [CRPlusStore sharedStore].isUnlocked;
+}
+
+- (NSString*)_finderOpeningPreference {
+  NSString* saved = [[NSUserDefaults standardUserDefaults] stringForKey:CRFinderOpeningKey];
+  return ([saved isEqualToString:@"open"] || [saved isEqualToString:@"import"]) ? saved : @"ask";
+}
+
+- (void)enqueueFinderComicURLs:(NSArray<NSURL*>*)urls {
+  if (!NSThread.isMainThread) {
+    NSArray* snapshot = [urls copy];
+    dispatch_async(dispatch_get_main_queue(), ^{ [self enqueueFinderComicURLs:snapshot]; });
+    [snapshot release];
+    return;
+  }
+  NSMutableSet* seen = [NSMutableSet set];
+  for (CRFinderBatch* waiting in _finderOpenBatches) {
+    for (CRFinderFile* file in waiting.files) [seen addObject:file.url.URLByStandardizingPath];
+  }
+  for (id entry in _externalComicURLQueue) {
+    if ([entry isKindOfClass:CRFinderFile.class]) [seen addObject:[(CRFinderFile*)entry url].URLByStandardizingPath];
+  }
+  NSMutableArray* files = [NSMutableArray array];
+  for (NSURL* url in [[self class] supportedComicURLsFromURLs:urls]) {
+    NSURL* key = url.URLByStandardizingPath;
+    if ([seen containsObject:key]) continue;
+    [seen addObject:key];
+    [files addObject:[[[CRFinderFile alloc] initWithURL:url] autorelease]];
+  }
+  if (!files.count) return;
+  if (!_finderOpenBatches) _finderOpenBatches = [[NSMutableArray alloc] init];
+  CRFinderBatch* batch = [[[CRFinderBatch alloc] init] autorelease];
+  batch.files = files;
+  batch.entitlementDeadline = NSProcessInfo.processInfo.systemUptime + 2.0;
+  [_finderOpenBatches addObject:batch];
+  [self _drainExternalComicURLQueue];
+}
+
+static NSString* CRFinderChoiceTitle(NSString* mode) {
+  if ([mode isEqualToString:@"open"]) return @"Open Without Importing";
+  if ([mode isEqualToString:@"import"]) return @"Import to Library";
+  return @"Ask Each Time";
+}
+
+static void CRAddFinderAction(UIAlertController* alert, NSString* title, NSString* identifier,
+                              UIAlertActionStyle style, void (^handler)(void)) {
+  UIAlertAction* action = [UIAlertAction actionWithTitle:title style:style handler:^(UIAlertAction* _) {
+    if (handler) handler();
+  }];
+  action.accessibilityIdentifier = identifier;
+  [alert addAction:action];
+}
+
+- (void)_importFinderBatch:(CRFinderBatch*)batch index:(NSUInteger)index
+               libraryURLs:(NSMutableArray*)copies failedNames:(NSMutableArray*)failures {
+  if (index == batch.files.count) {
+    _finderImportActive = NO;
+    [_finderOpenBatches removeObjectAtIndex:0];
+    if (failures.count) {
+      NSString* summary = [NSString stringWithFormat:@"These files could not be read or copied:\n%@",
+                           [failures componentsJoinedByString:@"\n"]];
+      [[AppDelegate sharedDelegate] showAlertWithTitle:@"Could Not Import Every Comic" message:summary
+        button:NSLocalizedString(@"INBOX_ALERT_BUTTON", nil)];
+    }
+    if (copies.count) [self enqueueComicURLsForOpening:copies];
+    [self _scheduleExternalOpenDrain];
+    return;
+  }
+  // Imports use the same serialized, coordinated copy and duplicate check as Add Files.
+  // Keep this batch (and its security scopes) alive through the last completion.
+  [[AppDelegate sharedDelegate] importFinderComicAtURL:batch.files[index].url
+    resultCompletion:^(BOOL imported, NSURL* libraryURL, BOOL createdCopy) {
+      if (imported && libraryURL && ![copies containsObject:libraryURL]) [copies addObject:libraryURL];
+      if (!imported) [failures addObject:batch.files[index].url.lastPathComponent];
+      [self _importFinderBatch:batch index:index + 1 libraryURLs:copies failedNames:failures];
+    }];
+}
+
+- (void)_resolveFinderBatch:(CRFinderBatch*)batch mode:(NSString*)mode {
+  if (_finderOpenBatches.firstObject != batch || _finderImportActive) return;
+  if ([mode isEqualToString:@"import"] && [self _canConfigureFinderOpening]) {
+    _finderImportActive = YES;
+    [self _importFinderBatch:batch index:0 libraryURLs:[NSMutableArray array] failedNames:[NSMutableArray array]];
+    return;
+  }
+  if (mode != nil) {
+    if (!_externalComicURLQueue) _externalComicURLQueue = [[NSMutableArray alloc] init];
+    [_externalComicURLQueue addObjectsFromArray:batch.files];
+  }
+  [_finderOpenBatches removeObjectAtIndex:0];
+  if (mode != nil) [self _didEnqueueExternalFiles];
+  else {
+    // A cancelled launch request must not discard the saved reader, or dismiss
+    // an existing reader merely to advance an unrelated queued file.
+    if (!_finderOpenBatches.count && !_externalComicURLQueue.count && _currentComic && !_comicPresentationActive) {
+      _startupPresentationsPending = YES;
+      [self performSelector:@selector(_continueStartupPresentations) withObject:nil afterDelay:0.25];
+    }
+    [self _scheduleExternalOpenDrain];
+  }
+}
+
+- (void)_handleFinderBatch:(CRFinderBatch*)batch presented:(UIViewController*)presented {
+  if (_finderImportActive) return;
+  if (_finderSettingsTransition) { [self _scheduleExternalOpenDrain]; return; }
+  UIViewController* presenter = presented ?: self;
+  if ([presenter.viewIfLoaded.accessibilityIdentifier isEqualToString:@"finder.choice"] ||
+      [presenter.presentedViewController.viewIfLoaded.accessibilityIdentifier isEqualToString:@"finder.choice"]) {
+    // A new batch can reach the front while a prior alert is animating away.
+    // An unanswered alert for this batch will call us; no idle polling is needed.
+    if (!batch.awaitingChoice) [self _scheduleExternalOpenDrain];
+    return;
+  }
+  BOOL plus = [self _canConfigureFinderOpening];
+  if (!plus && ![CRPlusStore sharedStore].hasCheckedInitialEntitlement &&
+      NSProcessInfo.processInfo.systemUptime < batch.entitlementDeadline) {
+    [self _scheduleExternalOpenDrain];
+    return;
+  }
+  NSString* mode = plus ? [self _finderOpeningPreference] : @"open";
+  if (![mode isEqualToString:@"ask"]) {
+    [self _resolveFinderBatch:batch mode:mode];
+    return;
+  }
+  if ((presented && ![presented isKindOfClass:ComicViewController.class]) ||
+      presenter.presentedViewController || presenter.isBeingPresented || presenter.isBeingDismissed ||
+      !presenter.viewIfLoaded.window || [[AppDelegate sharedDelegate] isSpinnerVisible] ||
+      [[LibraryUpdater sharedUpdater] isUpdating]) {
+    [self _scheduleExternalOpenDrain];
+    return;
+  }
+  NSString* selection = batch.files.count == 1 ? batch.files.firstObject.url.lastPathComponent :
+    [NSString stringWithFormat:@"%lu selected comics", (unsigned long)batch.files.count];
+  NSString* message = [NSString stringWithFormat:
+    @"%@\n\nRead the original files, or copy them into your library and open them there. Change your default in Settings → Finder Opening.", selection];
+  UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Open from Finder" message:message
+    preferredStyle:UIAlertControllerStyleAlert];
+  alert.view.accessibilityIdentifier = @"finder.choice";
+  CRAddFinderAction(alert, CRFinderChoiceTitle(@"open"), @"finder.openWithoutImporting", UIAlertActionStyleDefault,
+                    ^{ [self _resolveFinderBatch:batch mode:@"open"]; });
+  CRAddFinderAction(alert, CRFinderChoiceTitle(@"import"), @"finder.importToLibrary", UIAlertActionStyleDefault,
+                    ^{ [self _resolveFinderBatch:batch mode:@"import"]; });
+  CRAddFinderAction(alert, @"Cancel", @"finder.cancel", UIAlertActionStyleCancel,
+                    ^{ [self _resolveFinderBatch:batch mode:nil]; });
+  batch.awaitingChoice = YES;
+  [presenter presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)_showFinderOpening:(id)sender {
+  if (_finderSettingsTransition) return;
+  if (self.presentedViewController == _menuViewController && _menuViewController) {
+    _finderSettingsTransition = YES;
+    [_updateTimer setFireDate:NSDate.distantFuture];
+    [self dismissViewControllerAnimated:YES completion:^{
+      self->_finderSettingsTransition = NO;
+      [self _showFinderOpening:nil];
+    }];
+    return;
+  }
+  if (self.presentedViewController || self.isBeingDismissed || !self.viewIfLoaded.window) return;
+  if (![self _canConfigureFinderOpening]) {
+    CRPlusViewController* plus = [[[CRPlusViewController alloc] init] autorelease];
+    plus.entryContext = CRPlusEntryContextFinderOpening;
+    plus.onUnlock = ^{
+      if ([self _canConfigureFinderOpening]) [self _showFinderOpening:nil];
+    };
+    CRAdaptiveToolNavigationController* navigation =
+      [[[CRAdaptiveToolNavigationController alloc] initWithRootViewController:plus] autorelease];
+    navigation.modalPresentationStyle = UIModalPresentationFormSheet;
+    navigation.view.accessibilityIdentifier = @"finder.offer";
+    [self presentViewController:navigation animated:YES completion:nil];
+    return;
+  }
+  NSString* message = [NSString stringWithFormat:
+    @"When you open comics from Finder or Open With, ask before opening or use the same choice every time on this Mac. Imports keep the original files.\n\nCurrent setting: %@",
+    CRFinderChoiceTitle([self _finderOpeningPreference])];
+  UIAlertController* settings = [UIAlertController alertControllerWithTitle:@"Finder Opening" message:message
+    preferredStyle:UIAlertControllerStyleAlert];
+  settings.view.accessibilityIdentifier = @"finder.settings";
+  for (NSString* mode in @[@"ask", @"open", @"import"]) {
+    NSString* identifier = [@{@"ask":@"finder.askEachTime", @"open":@"finder.openWithoutImporting",
+                              @"import":@"finder.importToLibrary"} objectForKey:mode];
+    NSString* title = [mode isEqualToString:@"ask"] ? CRFinderChoiceTitle(mode) :
+      [@"Always " stringByAppendingString:CRFinderChoiceTitle(mode)];
+    CRAddFinderAction(settings, title, identifier, UIAlertActionStyleDefault, ^{
+      if ([self _canConfigureFinderOpening]) [[NSUserDefaults standardUserDefaults] setObject:mode forKey:CRFinderOpeningKey];
+      [self _scheduleExternalOpenDrain];
+    });
+  }
+  CRAddFinderAction(settings, @"Cancel", @"finder.cancel", UIAlertActionStyleCancel, ^{ [self _scheduleExternalOpenDrain]; });
+  [self presentViewController:settings animated:YES completion:nil];
+}
+#endif
+
 - (void)_enqueueComicURLsForOpening:(NSArray<NSURL*>*)urls
              deletesFilesOnClose:(BOOL)deletesFilesOnClose {
   if (![NSThread isMainThread]) {
@@ -706,15 +960,17 @@ static void __DisplayQueueCallBack(void* info) {
   if (!_externalComicURLQueue) _externalComicURLQueue = [[NSMutableArray alloc] init];
   NSArray<NSURL*>* supportedURLs = [[self class] supportedComicURLsFromURLs:urls];
   NSUInteger previousCount = _externalComicURLQueue.count;
-  BOOL readerAlreadyPresented = [self.presentedViewController isKindOfClass:[ComicViewController class]];
   [_externalComicURLQueue addObjectsFromArray:supportedURLs];
   if (deletesFilesOnClose && supportedURLs.count > 0) {
     if (!_directOpenTemporaryURLs) _directOpenTemporaryURLs = [[NSMutableSet alloc] init];
     [_directOpenTemporaryURLs addObjectsFromArray:supportedURLs];
   }
   if (_externalComicURLQueue.count == previousCount) return;
-  if (readerAlreadyPresented) _dismissPresentedComicForIncomingURL = YES;
+  [self _didEnqueueExternalFiles];
+}
 
+- (void)_didEnqueueExternalFiles {
+  if ([self.presentedViewController isKindOfClass:ComicViewController.class]) _dismissPresentedComicForIncomingURL = YES;
   // A URL delivered at launch takes precedence over restoring the last reader.
   // An already presented library reader keeps its model until dismissal so its
   // current position can be saved normally.
@@ -725,8 +981,13 @@ static void __DisplayQueueCallBack(void* info) {
   [self _drainExternalComicURLQueue];
 }
 
+- (void)_scheduleExternalOpenDrain {
+  [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(_drainExternalComicURLQueue) object:nil];
+  [self performSelector:@selector(_drainExternalComicURLQueue) withObject:nil afterDelay:0.25];
+}
+
 - (void)_drainExternalComicURLQueue {
-  if (_externalComicURLQueue.count == 0) return;
+  if (_externalComicURLQueue.count == 0 && ![self hasPendingFinderOpening]) return;
   if (!_launched || _startupPresentationsPending) return;
   if (_pendingWebComicURL) {
     [self _tryOpenPendingWebComic];
@@ -748,6 +1009,13 @@ static void __DisplayQueueCallBack(void* info) {
     return;
   }
 
+#if TARGET_OS_MACCATALYST
+  if (_finderOpenBatches.count) {
+    [self _handleFinderBatch:_finderOpenBatches.firstObject presented:presented];
+    return;
+  }
+#endif
+  if (!_externalComicURLQueue.count) return;
   if (presented) {
     if (![presented isKindOfClass:[ComicViewController class]]) {
       // Programmatic dismissal of a Catalyst form sheet does not always make
@@ -783,7 +1051,11 @@ static void __DisplayQueueCallBack(void* info) {
   _dismissPresentedComicForIncomingURL = NO;
   if ([delegate isSpinnerVisible] || [[LibraryUpdater sharedUpdater] isUpdating]) return;
 
-  NSURL* url = [_externalComicURLQueue firstObject];
+  id entry = [_externalComicURLQueue firstObject];
+  NSURL* url = entry;
+#if TARGET_OS_MACCATALYST
+  if ([entry isKindOfClass:CRFinderFile.class]) url = [(CRFinderFile*)entry url];
+#endif
   BOOL deletesFileOnClose = [_directOpenTemporaryURLs containsObject:url];
   Comic* indexedComic = [self _indexedComicForURL:url];
   if (indexedComic) {
@@ -970,7 +1242,7 @@ static void __DisplayQueueCallBack(void* info) {
 
 - (void) whatsNewDidDismiss {
   _releaseNewsDismissed = YES;
-  [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kDefaultKey_ReleaseNewsDismissed];
+  [[NSUserDefaults standardUserDefaults] setBool:YES forKey:CRReleaseNewsKey];
   _whatsNewBanner.hidden = YES;
   [self.view setNeedsLayout];
 }
@@ -982,7 +1254,11 @@ static void __DisplayQueueCallBack(void* info) {
 
 - (void) whatsNewDidRequestPlus {
   [self whatsNewDidDismiss];
+#if TARGET_OS_MACCATALYST
+  [self _showFinderOpening:nil];
+#else
   [self _showPlus:nil];
+#endif
 }
 
 - (void) _setReadForItem:(DatabaseObject*)item {
@@ -1186,7 +1462,27 @@ static void __DisplayQueueCallBack(void* info) {
                                              object:[CRPlusStore sharedStore]];
 
   _menuViewController = [[UIViewController alloc] init];
+  UIButton* writeReview = [UIButton buttonWithType:UIButtonTypeSystem];
+  writeReview.frame = CGRectMake(10, CGRectGetMaxY(_versionLabel.frame) + 6, _menuView.bounds.size.width - 20, 44);
+  writeReview.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+  writeReview.accessibilityIdentifier = @"settings.writeReview";
+  [writeReview setTitle:NSLocalizedString(@"WRITE_REVIEW_BUTTON", nil) forState:UIControlStateNormal];
+  [writeReview addTarget:self action:@selector(_writeAppStoreReview:) forControlEvents:UIControlEventTouchUpInside];
+  CGRect menuFrame = _menuView.frame;
+  menuFrame.size.height = CGRectGetMaxY(writeReview.frame) + 10;
+  _menuView.frame = menuFrame;
+  [_menuView addSubview:writeReview];
   [self _applyMenuTheme];
+#if TARGET_OS_MACCATALYST
+  UIButton* finderOpening = [UIButton buttonWithType:UIButtonTypeSystem];
+  finderOpening.frame = CGRectMake(10, CGRectGetMaxY(_purchaseButton.frame) + 5, 300, 44);
+  finderOpening.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+  [finderOpening setTitle:@"Finder Opening… · Plus" forState:UIControlStateNormal];
+  finderOpening.accessibilityIdentifier = @"library.finderOpening";
+  finderOpening.accessibilityHint = @"Configure how ComicReader opens files from Finder on this Mac.";
+  [finderOpening addTarget:self action:@selector(_showFinderOpening:) forControlEvents:UIControlEventTouchUpInside];
+  [_menuView addSubview:finderOpening];
+#endif
   CRSettingsScrollView* menuScrollView = [[CRSettingsScrollView alloc] initWithSettingsContentView:_menuView];
   _menuViewController.view = menuScrollView;
   [menuScrollView release];
@@ -2028,10 +2324,17 @@ static void __DisplayQueueCallBack(void* info) {
       self.presentedViewController || self.isBeingPresented || self.isBeingDismissed ||
       [[AppDelegate sharedDelegate] isAlertVisible] || [[AppDelegate sharedDelegate] isSpinnerVisible] ||
       [[LibraryUpdater sharedUpdater] isUpdating] || _pendingWebComicURL || _externalComicURLQueue.count > 0 ||
+      _incomingComicDismissalPending || [self hasPendingFinderOpening] || [CRPlusStore sharedStore].isBusy ||
       _window.windowScene.activationState != UISceneActivationStateForegroundActive) {
     return;
   }
   [[CRReviewPrompt sharedPrompt] requestReviewIfEligibleInScene:_window.windowScene];
+}
+
+- (void)_writeAppStoreReview:(UIButton*)sender {
+  // An explicit Settings action opens Apple's review page even if StoreKit
+  // has suppressed automatic prompts.
+  [[UIApplication sharedApplication] openURL:[CRReviewPrompt writeReviewURL] options:@{} completionHandler:nil];
 }
 
 - (void) _requireUpdate {
@@ -2043,7 +2346,7 @@ static void __DisplayQueueCallBack(void* info) {
   if (notification.object == _window.windowScene && _pendingWebComicURL) {
     dispatch_async(dispatch_get_main_queue(), ^{ [self _tryOpenPendingWebComic]; });
   }
-  if (notification.object == _window.windowScene && _externalComicURLQueue.count > 0) {
+  if (notification.object == _window.windowScene && (_externalComicURLQueue.count > 0 || [self hasPendingFinderOpening])) {
     dispatch_async(dispatch_get_main_queue(), ^{ [self _drainExternalComicURLQueue]; });
   }
   if (notification.object == _window.windowScene && _startupPresentationsPending) {
@@ -2086,7 +2389,7 @@ static void __DisplayQueueCallBack(void* info) {
   }
 
   _startupPresentationsPending = NO;
-  if (_externalComicURLQueue.count > 0) {
+  if (_externalComicURLQueue.count > 0 || [self hasPendingFinderOpening]) {
     [self _drainExternalComicURLQueue];
     return;
   }

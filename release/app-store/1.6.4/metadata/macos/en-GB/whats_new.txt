@@ -1,0 +1,3 @@
+Choose what happens when you open a comic from Finder. ComicReader Plus can ask whether to open without importing or copy the comic into your library. Set a default any time in Settings → Finder Opening. Works with PDF, CBZ/ZIP and classic CBR/RAR.
+
+Opening a comic in place and choosing Add to Library from the reader are still free. The original stays where it is.

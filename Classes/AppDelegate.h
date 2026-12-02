@@ -36,6 +36,11 @@
 - (BOOL) importComicAtURL:(NSURL*)url completion:(void (^)(BOOL imported))completion;
 - (BOOL)importComicAtURL:(NSURL*)url
        resultCompletion:(void (^)(BOOL imported, NSURL* libraryURL, BOOL createdCopy))completion;
+#if TARGET_OS_MACCATALYST
+// Finder batches display their import failures together after processing all selected files.
+- (BOOL)importFinderComicAtURL:(NSURL*)url
+             resultCompletion:(void (^)(BOOL imported, NSURL* libraryURL, BOOL createdCopy))completion;
+#endif
 - (void)openComicURLs:(NSArray<NSURL*>*)urls;
 - (void) connectWindowScene:(UIWindowScene*)scene;
 @end

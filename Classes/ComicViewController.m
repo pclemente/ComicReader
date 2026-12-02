@@ -397,8 +397,18 @@ void CRRemoveDirectOpenTemporaryFileAtURL(NSURL* url) {
 }
 
 - (BOOL) navigationBar:(UINavigationBar*)navigationBar shouldPopItem:(UINavigationItem*)item {
-  [self dismissViewControllerAnimated:YES completion:nil];
+  [self _closeAfterReading];
   return YES;
+}
+
+- (void)_closeAfterReading {
+  // A file replacement or an Add to Library transition can also dismiss the
+  // reader. Only an explicit exit from a successfully displayed page counts.
+  ComicPageView* page = (ComicPageView*)_documentView.selectedPageView;
+  if (_readerReady && page.displayView && page.renderedDisplayScale > 0) {
+    _reviewExitPageNumber = (NSUInteger)_documentView.selectedPageIndex + 1;
+  }
+  [self dismissViewControllerAnimated:YES completion:nil];
 }
 
 - (CGFloat) _displayScaleForPageView:(UIView*)pageView documentView:(DocumentView*)documentView {
@@ -456,11 +466,11 @@ void CRRemoveDirectOpenTemporaryFileAtURL(NSURL* url) {
 }
 
 - (void) documentViewDidReachFirstPage:(DocumentView*)documentView {
-  [self dismissViewControllerAnimated:YES completion:nil];
+  [self _closeAfterReading];
 }
 
 - (void) documentViewDidReachLastPage:(DocumentView*)documentView {
-  [self dismissViewControllerAnimated:YES completion:nil];
+  [self _closeAfterReading];
 }
 
 - (void) viewDidLoad {
@@ -749,7 +759,8 @@ void CRRemoveDirectOpenTemporaryFileAtURL(NSURL* url) {
   
   [[AppDelegate sharedInstance] hideSpinner:YES];
   if (_readerReady && _documentView.pageViews.count > 0) {
-    [[CRReviewPrompt sharedPrompt] beginReading];
+    [[CRReviewPrompt sharedPrompt] beginReadingOnPage:_documentView.selectedPageIndex
+                                          pageCount:_documentView.pageViews.count];
     if (self.view.window.windowScene.activationState != UISceneActivationStateForegroundActive) {
       [[CRReviewPrompt sharedPrompt] pauseReading];
     }
@@ -772,7 +783,9 @@ void CRRemoveDirectOpenTemporaryFileAtURL(NSURL* url) {
   }
   
   _preservingReaderForToolsSheet = NO;
-  [[CRReviewPrompt sharedPrompt] endReading];
+  [[CRReviewPrompt sharedPrompt] endReadingOnPage:(NSInteger)_reviewExitPageNumber - 1
+                                    userInitiated:(_reviewExitPageNumber > 0)];
+  _reviewExitPageNumber = 0;
   _readerReady = NO;
   if (_comic) {
     [[CRLibrarySyncCoordinator sharedCoordinator] endReadingComic:_comic];
@@ -807,7 +820,7 @@ void CRRemoveDirectOpenTemporaryFileAtURL(NSURL* url) {
 
 - (void) _reviewPromptSceneDidActivate:(NSNotification*)notification {
   if (![self _reviewPromptNotificationMatchesCurrentScene:notification] ||
-      !_readerReady || self.isBeingDismissed || !self.view.window) return;
+      !_readerReady || _preservingReaderForToolsSheet || self.isBeingDismissed || !self.view.window) return;
   [[CRReviewPrompt sharedPrompt] resumeReading];
 }
 
@@ -851,6 +864,21 @@ void CRRemoveDirectOpenTemporaryFileAtURL(NSURL* url) {
   _documentView.selectedPageIndex = _navigationControl.currentPage;
 }
 
+- (void)_presentReaderTools:(UIViewController*)navigation {
+  _preservingReaderForToolsSheet = YES;
+  [[CRReviewPrompt sharedPrompt] pauseReading];
+  [self presentViewController:navigation animated:YES completion:nil];
+}
+
+- (void)_dismissReaderTools {
+  [self dismissViewControllerAnimated:YES completion:^{
+    self->_preservingReaderForToolsSheet = NO;
+    if (self.view.window.windowScene.activationState == UISceneActivationStateForegroundActive && self.view.window) {
+      [[CRReviewPrompt sharedPrompt] resumeReading];
+    }
+  }];
+}
+
 - (void) _showImageFilters:(id)sender {
   if (!_readerReady || self.presentedViewController) return;
   CRReaderImageFiltersViewController* controller = [[CRReaderImageFiltersViewController alloc] init];
@@ -858,8 +886,7 @@ void CRRemoveDirectOpenTemporaryFileAtURL(NSURL* url) {
   CRAdaptiveToolNavigationController* navigation = [[CRAdaptiveToolNavigationController alloc] initWithRootViewController:controller];
   navigation.modalPresentationStyle = UIModalPresentationFormSheet;
   navigation.modalInPresentation = YES;
-  _preservingReaderForToolsSheet = YES;
-  [self presentViewController:navigation animated:YES completion:nil];
+  [self _presentReaderTools:navigation];
   [controller release];
   [navigation release];
 }
@@ -871,14 +898,13 @@ void CRRemoveDirectOpenTemporaryFileAtURL(NSURL* url) {
   CRAdaptiveToolNavigationController* navigation = [[CRAdaptiveToolNavigationController alloc] initWithRootViewController:controller];
   navigation.modalPresentationStyle = UIModalPresentationFormSheet;
   navigation.modalInPresentation = YES;
-  _preservingReaderForToolsSheet = YES;
-  [self presentViewController:navigation animated:YES completion:nil];
+  [self _presentReaderTools:navigation];
   [controller release];
   [navigation release];
 }
 
 - (void) comicTextViewControllerDidRequestClose:(CRComicTextViewController*)controller {
-  [self dismissViewControllerAnimated:YES completion:^{ self->_preservingReaderForToolsSheet = NO; }];
+  [self _dismissReaderTools];
 }
 
 - (void) comicTextViewController:(CRComicTextViewController*)controller didSelectPageIndex:(NSInteger)pageIndex {
@@ -887,7 +913,7 @@ void CRRemoveDirectOpenTemporaryFileAtURL(NSURL* url) {
     _navigationControl.currentPage = pageIndex;
     [self saveState];
   }
-  [self dismissViewControllerAnimated:YES completion:^{ self->_preservingReaderForToolsSheet = NO; }];
+  [self _dismissReaderTools];
 }
 
 - (void) readerImageFiltersDidChange {
@@ -897,7 +923,7 @@ void CRRemoveDirectOpenTemporaryFileAtURL(NSURL* url) {
 }
 
 - (void) readerImageFiltersDidRequestClose {
-  [self dismissViewControllerAnimated:YES completion:^{ self->_preservingReaderForToolsSheet = NO; }];
+  [self _dismissReaderTools];
 }
 
 - (void) _showPageBookmarks:(id)sender {
@@ -913,16 +939,13 @@ void CRRemoveDirectOpenTemporaryFileAtURL(NSURL* url) {
   CRAdaptiveToolNavigationController* navigation = [[CRAdaptiveToolNavigationController alloc] initWithRootViewController:controller];
   navigation.modalPresentationStyle = UIModalPresentationFormSheet;
   navigation.modalInPresentation = YES;
-  _preservingReaderForToolsSheet = YES;
-  [self presentViewController:navigation animated:YES completion:nil];
+  [self _presentReaderTools:navigation];
   [controller release];
   [navigation release];
 }
 
 - (void) pageBookmarksViewControllerDidRequestClose:(CRPageBookmarksViewController*)viewController {
-  [self dismissViewControllerAnimated:YES completion:^{
-    self->_preservingReaderForToolsSheet = NO;
-  }];
+  [self _dismissReaderTools];
 }
 
 - (void) pageBookmarksViewController:(CRPageBookmarksViewController*)viewController
@@ -932,9 +955,7 @@ void CRRemoveDirectOpenTemporaryFileAtURL(NSURL* url) {
     _navigationControl.currentPage = pageIndex;
     [self saveState];
   }
-  [self dismissViewControllerAnimated:YES completion:^{
-    self->_preservingReaderForToolsSheet = NO;
-  }];
+  [self _dismissReaderTools];
 }
 
 @end

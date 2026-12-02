@@ -1,0 +1,1 @@
+Ahora puedes abrir la página del App Store para escribir una reseña desde Settings. ComicReader espera a una pausa tras la lectura antes de solicitar una valoración.
