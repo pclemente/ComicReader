@@ -98,12 +98,19 @@
 - (void)_handleFinderBatch:(id)batch presented:(UIViewController*)presented;
 - (void)_resolveFinderBatch:(id)batch mode:(NSString*)mode;
 @end
+// The chooser needs a foreground presentation anchor. A detached test view can
+// report the real host window without mounting a second half-built library UI.
+@interface CRFinderPresentationAnchor : UIView
+@end
+@implementation CRFinderPresentationAnchor
+- (UIWindow*)window { return [AppDelegate sharedDelegate].window; }
+@end
 @interface CRFinderDecisionLibrary : LibraryViewController
 @property(nonatomic) BOOL hasPlus;
 @property(nonatomic, strong) UIAlertController* decision;
 @end
 @implementation CRFinderDecisionLibrary
-- (void)loadView { self.view = [[UIView alloc] init]; }
+- (void)loadView { self.view = [[CRFinderPresentationAnchor alloc] init]; }
 - (void)viewDidLoad {}
 - (BOOL)_canConfigureFinderOpening { return self.hasPlus; }
 - (void)_drainExternalComicURLQueue {}
@@ -1334,6 +1341,50 @@
   }
 }
 
+- (void)testFinderPresentsBothChoicesInTheForegroundLibrary {
+  LibraryViewController* library = (LibraryViewController*)[AppDelegate sharedDelegate].viewController;
+  NSURL* file = [self createPDFNamed:[NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"pdf"]
+                        inDirectory:NSTemporaryDirectory()];
+  NSUserDefaults* defaults = NSUserDefaults.standardUserDefaults;
+  id previous = [defaults objectForKey:@"finderOpeningBehavior"];
+  Method allowed = class_getInstanceMethod(LibraryViewController.class, NSSelectorFromString(@"_canConfigureFinderOpening"));
+  IMP entitled = imp_implementationWithBlock(^BOOL(id controller) { return YES; });
+  IMP original = method_setImplementation(allowed, entitled);
+  @try {
+    [defaults removeObjectForKey:@"finderOpeningBehavior"];
+    [[AppDelegate sharedDelegate] openComicURLs:@[file]];
+    NSPredicate* sheetVisible = [NSPredicate predicateWithBlock:^BOOL(id object, NSDictionary* bindings) {
+      UIViewController* sheet = library.presentedViewController;
+      return [sheet.viewIfLoaded.accessibilityIdentifier isEqualToString:@"finder.choice"] &&
+             sheet.viewIfLoaded.window != nil && !sheet.isBeingPresented;
+    }];
+    XCTestExpectation* visible = [self expectationForPredicate:sheetVisible evaluatedWithObject:library handler:nil];
+    [self waitForExpectations:@[visible] timeout:6];
+    UIAlertController* sheet = (UIAlertController*)library.presentedViewController;
+    XCTAssertTrue([sheet isKindOfClass:UIAlertController.class]);
+    if (![sheet isKindOfClass:UIAlertController.class]) return;
+    XCTAssertEqualObjects(sheet.title, @"Open from Finder");
+    XCTAssertTrue([sheet.message containsString:file.lastPathComponent]);
+    XCTAssertEqualObjects([sheet.actions valueForKey:@"title"], (@[@"Open Without Importing", @"Import to Library", @"Cancel"]));
+    UIWindow* window = sheet.view.window;
+    UIGraphicsImageRenderer* renderer = [[UIGraphicsImageRenderer alloc] initWithBounds:window.bounds];
+    XCTAttachment* capture = [XCTAttachment attachmentWithImage:[renderer imageWithActions:^(UIGraphicsImageRendererContext* context) {
+      [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:YES];
+    }]];
+    capture.name = @"Foreground Finder choices";
+    capture.lifetime = XCTAttachmentLifetimeKeepAlways;
+    [self addAttachment:capture];
+  } @finally {
+    id batch = [[library valueForKey:@"finderOpenBatches"] firstObject];
+    if (batch) [library _resolveFinderBatch:batch mode:nil];
+    if ([library.presentedViewController.viewIfLoaded.accessibilityIdentifier isEqualToString:@"finder.choice"])
+      [library dismissViewControllerAnimated:NO completion:nil];
+    [defaults setObject:previous forKey:@"finderOpeningBehavior"];
+    method_setImplementation(allowed, original);
+    imp_removeBlock(entitled);
+  }
+}
+
 - (void)testFinderAskCanCancelOnlyTheCurrentSelectionAndReadNextOriginal {
   CRFinderDecisionLibrary* library = [CRFinderDecisionLibrary new];
   library.hasPlus = YES;
@@ -1348,7 +1399,7 @@
   id previous = [defaults objectForKey:@"finderOpeningBehavior"];
   @try {
     [defaults removeObjectForKey:@"finderOpeningBehavior"];
-    [[AppDelegate sharedDelegate].window addSubview:library.view];
+    [library loadViewIfNeeded];
     [library enqueueFinderComicURLs:@[one, one, [one URLByAppendingPathExtension:@"txt"]]];
     [library enqueueFinderComicURLs:@[two]];
     NSArray* batches = [library valueForKey:@"finderOpenBatches"];
@@ -1376,7 +1427,6 @@
     for (NSString* path in paths) XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:path]);
   } @finally {
     [defaults setObject:previous forKey:@"finderOpeningBehavior"];
-    [library.view removeFromSuperview];
   }
 }
 
@@ -1397,15 +1447,29 @@
   id previous = [defaults objectForKey:@"finderOpeningBehavior"];
   @try {
     [defaults setObject:@"import" forKey:@"finderOpeningBehavior"];
+    [library loadViewIfNeeded];
     for (int iteration=0; iteration<2; ++iteration) {
       [library enqueueFinderComicURLs:iteration ? @[source] : @[invalid, source, source]];
       NSArray* batches = [library valueForKey:@"finderOpenBatches"];
-      [library _handleFinderBatch:batches.firstObject presented:nil];
+      id batch = batches.firstObject;
+      [library _handleFinderBatch:batch presented:nil];
       NSDate* until = [NSDate dateWithTimeIntervalSinceNow:15];
-      while (batches.count && until.timeIntervalSinceNow > 0)
+      while (batches.count && ![[batch valueForKey:@"importFailures"] count] && until.timeIntervalSinceNow > 0)
         [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
-      XCTAssertEqual(batches.count, 0u);
       [self waitForLibrary];
+      if (!iteration) {
+        XCTAssertEqualObjects([batch valueForKey:@"importFailures"], (@[invalid.lastPathComponent]));
+        XCTAssertEqual([[library valueForKey:@"externalComicURLQueue"] count], 0u);
+        [library _handleFinderBatch:batch presented:nil];
+        XCTAssertEqualObjects(library.decision.view.accessibilityIdentifier, @"finder.importFailures");
+        XCTAssertTrue([library.decision.message containsString:invalid.lastPathComponent]);
+        XCTAssertFalse([library.decision.message containsString:source.lastPathComponent]);
+        XCTAssertEqualObjects([library.decision.actions valueForKey:@"accessibilityIdentifier"], (@[@"finder.importFailures.ok"]));
+        [batch setValue:@YES forKey:@"acknowledgedImportFailures"];
+        library.decision = nil;
+        [library _handleFinderBatch:batch presented:nil];
+      }
+      XCTAssertEqual(batches.count, 0u);
     }
     XCTAssertEqualObjects([NSData dataWithContentsOfURL:source], original);
     XCTAssertEqualObjects([NSData dataWithContentsOfFile:paths[0]], original);
@@ -1439,6 +1503,55 @@
     XCTAssertEqualObjects([queued valueForKey:@"url"], original);
     XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:destination]);
   } @finally { [defaults setObject:previous forKey:@"finderOpeningBehavior"]; }
+}
+
+- (void)testMixedFinderImportShowsErrorThenReadsSuccessfulLibraryCopy {
+  AppDelegate* app = [AppDelegate sharedDelegate];
+  LibraryViewController* library = (LibraryViewController*)app.viewController;
+  NSString* prefix = NSUUID.UUID.UUIDString;
+  NSURL* good = [self createPDFNamed:[prefix stringByAppendingPathExtension:@"pdf"] inDirectory:NSTemporaryDirectory()];
+  NSURL* bad = [[good URLByDeletingLastPathComponent] URLByAppendingPathComponent:[prefix stringByAppendingPathExtension:@"cbz"]];
+  XCTAssertTrue([@"broken comic" writeToURL:bad atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+  NSString* copy = [[LibraryConnection libraryRootPath] stringByAppendingPathComponent:good.lastPathComponent];
+  [self.createdPaths addObjectsFromArray:@[copy, bad.path]];
+  NSUserDefaults* defaults = NSUserDefaults.standardUserDefaults;
+  id previous = [defaults objectForKey:@"finderOpeningBehavior"];
+  Method allowed = class_getInstanceMethod(LibraryViewController.class, NSSelectorFromString(@"_canConfigureFinderOpening"));
+  IMP entitled = imp_implementationWithBlock(^BOOL(id controller) { return YES; });
+  IMP original = method_setImplementation(allowed, entitled);
+  @try {
+    [defaults setObject:@"import" forKey:@"finderOpeningBehavior"];
+    [app openComicURLs:@[bad, good]];
+    NSPredicate* errorVisible = [NSPredicate predicateWithBlock:^BOOL(id object, NSDictionary* bindings) {
+      UIViewController* sheet = library.presentedViewController;
+      return [sheet.viewIfLoaded.accessibilityIdentifier isEqualToString:@"finder.importFailures"] &&
+             sheet.viewIfLoaded.window != nil && !sheet.isBeingPresented;
+    }];
+    [self waitForExpectations:@[[self expectationForPredicate:errorVisible evaluatedWithObject:library handler:nil]] timeout:12];
+    UIAlertController* alert = (UIAlertController*)library.presentedViewController;
+    XCTAssertTrue([alert isKindOfClass:UIAlertController.class]);
+    if (![alert isKindOfClass:UIAlertController.class]) return;
+    XCTAssertTrue([alert.message containsString:bad.lastPathComponent]);
+    XCTAssertFalse([alert.message containsString:good.lastPathComponent]);
+    XCTAssertEqualObjects([alert.actions valueForKey:@"accessibilityIdentifier"], (@[@"finder.importFailures.ok"]));
+    XCTAssertEqualObjects([NSData dataWithContentsOfFile:copy], [NSData dataWithContentsOfURL:good]);
+    id batch = [[library valueForKey:@"finderOpenBatches"] firstObject];
+    [batch setValue:@YES forKey:@"acknowledgedImportFailures"];
+    [library dismissViewControllerAnimated:NO completion:^{
+      [library _handleFinderBatch:batch presented:nil];
+    }];
+    NSPredicate* readingCopy = [NSPredicate predicateWithBlock:^BOOL(id object, NSDictionary* bindings) {
+      ComicViewController* reader = (ComicViewController*)library.presentedViewController;
+      return [reader isKindOfClass:ComicViewController.class] && reader.viewIfLoaded.window != nil &&
+             !reader.isBeingPresented && !reader.isExternalComic;
+    }];
+    [self waitForExpectations:@[[self expectationForPredicate:readingCopy evaluatedWithObject:library handler:nil]] timeout:10];
+  } @finally {
+    [defaults setObject:previous forKey:@"finderOpeningBehavior"];
+    method_setImplementation(allowed, original);
+    imp_removeBlock(entitled);
+    [library dismissViewControllerAnimated:NO completion:nil];
+  }
 }
 
 - (void)testCatalystStandardOpenCommandIsAvailableAndTitledForLibraryAndReader {

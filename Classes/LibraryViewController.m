@@ -63,9 +63,17 @@ static NSString* const CRReleaseNewsKey = @"releaseNewsFinderOpeningShown";
 @property(nonatomic, copy) NSArray<CRFinderFile*>* files;
 @property(nonatomic) NSTimeInterval entitlementDeadline;
 @property(nonatomic) BOOL awaitingChoice;
+@property(nonatomic, copy) NSArray<NSString*>* importFailures;
+@property(nonatomic, copy) NSArray<NSURL*>* importedURLs;
+@property(nonatomic) BOOL acknowledgedImportFailures;
 @end
 @implementation CRFinderBatch
-- (void)dealloc { [_files release]; [super dealloc]; }
+- (void)dealloc {
+  [_files release];
+  [_importFailures release];
+  [_importedURLs release];
+  [super dealloc];
+}
 @end
 #else
 static NSString* const CRReleaseNewsKey = kDefaultKey_ReleaseNewsDismissed;
@@ -805,19 +813,28 @@ static void CRAddFinderAction(UIAlertController* alert, NSString* title, NSStrin
   [alert addAction:action];
 }
 
+- (void)_finishFinderImportBatch:(CRFinderBatch*)batch libraryURLs:(NSArray<NSURL*>*)urls {
+  if (_finderOpenBatches.firstObject != batch) return;
+  NSArray* ready = [urls copy];
+  [_finderOpenBatches removeObjectAtIndex:0];
+  if (ready.count) [self enqueueComicURLsForOpening:ready];
+  [ready release];
+  [self _scheduleExternalOpenDrain];
+}
+
 - (void)_importFinderBatch:(CRFinderBatch*)batch index:(NSUInteger)index
                libraryURLs:(NSMutableArray*)copies failedNames:(NSMutableArray*)failures {
   if (index == batch.files.count) {
     _finderImportActive = NO;
-    [_finderOpenBatches removeObjectAtIndex:0];
     if (failures.count) {
-      NSString* summary = [NSString stringWithFormat:@"These files could not be read or copied:\n%@",
-                           [failures componentsJoinedByString:@"\n"]];
-      [[AppDelegate sharedDelegate] showAlertWithTitle:@"Could Not Import Every Comic" message:summary
-        button:NSLocalizedString(@"INBOX_ALERT_BUTTON", nil)];
+      // An import may finish during a Finder dialog's dismissal or a library scan.
+      // Keep this result ahead of later batches until its own alert is acknowledged.
+      batch.importFailures = failures;
+      batch.importedURLs = copies;
+      [self _scheduleExternalOpenDrain];
+    } else {
+      [self _finishFinderImportBatch:batch libraryURLs:copies];
     }
-    if (copies.count) [self enqueueComicURLsForOpening:copies];
-    [self _scheduleExternalOpenDrain];
     return;
   }
   // Imports use the same serialized, coordinated copy and duplicate check as Add Files.
@@ -854,10 +871,41 @@ static void CRAddFinderAction(UIAlertController* alert, NSString* title, NSStrin
   }
 }
 
+- (UIViewController*)_quietFinderPresenterWithPresented:(UIViewController*)presented {
+  UIViewController* presenter = presented ?: self;
+  if ((presented && ![presented isKindOfClass:ComicViewController.class]) ||
+      presenter.presentedViewController || presenter.isBeingPresented || presenter.isBeingDismissed ||
+      presenter.transitionCoordinator || !presenter.viewIfLoaded.window || _incomingComicDismissalPending ||
+      [[AppDelegate sharedDelegate] isSpinnerVisible] || [[LibraryUpdater sharedUpdater] isUpdating]) return nil;
+  return presenter;
+}
+
 - (void)_handleFinderBatch:(CRFinderBatch*)batch presented:(UIViewController*)presented {
   if (_finderImportActive) return;
   if (_finderSettingsTransition) { [self _scheduleExternalOpenDrain]; return; }
   UIViewController* presenter = presented ?: self;
+  if (batch.importFailures.count) {
+    UIViewController* top = presenter.presentedViewController ?: presenter;
+    if ([top.viewIfLoaded.accessibilityIdentifier isEqualToString:@"finder.importFailures"] && !batch.acknowledgedImportFailures) return;
+    UIViewController* quietPresenter = [self _quietFinderPresenterWithPresented:presented];
+    if (!quietPresenter) { [self _scheduleExternalOpenDrain]; return; }
+    if (batch.acknowledgedImportFailures) {
+      [self _finishFinderImportBatch:batch libraryURLs:batch.importedURLs];
+      return;
+    }
+    NSString* message = [NSString stringWithFormat:@"These files could not be read or copied:\n%@",
+                         [batch.importFailures componentsJoinedByString:@"\n"]];
+    UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Could Not Import Every Comic"
+      message:message preferredStyle:UIAlertControllerStyleAlert];
+    alert.view.accessibilityIdentifier = @"finder.importFailures";
+    CRAddFinderAction(alert, @"OK", @"finder.importFailures.ok",
+                      UIAlertActionStyleDefault, ^{
+      batch.acknowledgedImportFailures = YES;
+      [self _scheduleExternalOpenDrain];
+    });
+    [quietPresenter presentViewController:alert animated:YES completion:nil];
+    return;
+  }
   if ([presenter.viewIfLoaded.accessibilityIdentifier isEqualToString:@"finder.choice"] ||
       [presenter.presentedViewController.viewIfLoaded.accessibilityIdentifier isEqualToString:@"finder.choice"]) {
     // A new batch can reach the front while a prior alert is animating away.
@@ -876,10 +924,7 @@ static void CRAddFinderAction(UIAlertController* alert, NSString* title, NSStrin
     [self _resolveFinderBatch:batch mode:mode];
     return;
   }
-  if ((presented && ![presented isKindOfClass:ComicViewController.class]) ||
-      presenter.presentedViewController || presenter.isBeingPresented || presenter.isBeingDismissed ||
-      !presenter.viewIfLoaded.window || [[AppDelegate sharedDelegate] isSpinnerVisible] ||
-      [[LibraryUpdater sharedUpdater] isUpdating]) {
+  if (![self _quietFinderPresenterWithPresented:presented]) {
     [self _scheduleExternalOpenDrain];
     return;
   }
@@ -1000,9 +1045,13 @@ static void CRAddFinderAction(UIAlertController* alert, NSString* title, NSStrin
   }
   AppDelegate* delegate = [AppDelegate sharedDelegate];
   UIWindowScene* windowScene = _window.windowScene;
-  if (!_window || effectiveWindow != _window || !windowScene ||
-      windowScene.activationState != UISceneActivationStateForegroundActive ||
-      self.isBeingPresented || self.isBeingDismissed) return;
+  if (!_window || !windowScene || windowScene.activationState != UISceneActivationStateForegroundActive) return;
+  if (effectiveWindow != _window || self.isBeingPresented || self.isBeingDismissed) {
+#if TARGET_OS_MACCATALYST
+    if (_finderOpenBatches.count) [self _scheduleExternalOpenDrain];
+#endif
+    return;
+  }
   if ([delegate isAlertVisible]) {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(_drainExternalComicURLQueue) object:nil];
     [self performSelector:@selector(_drainExternalComicURLQueue) withObject:nil afterDelay:0.35];
